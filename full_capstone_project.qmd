@@ -1,0 +1,513 @@
+---
+title: "full_capstone_project"
+format: html
+editor: visual
+---
+
+```{r}
+#| message: false
+ 
+
+library(tidymodels)
+```
+
+
+```{r}
+#| message: false
+
+
+
+library(tidyverse)
+library(haven)
+
+theme_set(theme_classic())
+```
+
+# Loading in of Necessary Data Files 
+
+```{r}
+load("C:/Users/hardy/OneDrive/Documents/capstone/data/NSDUH_2021_2024.RData")
+```
+
+```{r}
+MIDUS_data <- read_sav("C:/Users/hardy/OneDrive/Documents/capstone/data/MR2_P1_SURVEY_N2154_20251003.sav")
+```
+
+# Distillation of Data Variables
+
+```{r}
+SAMHSA_data <- NSDUH_2021_2024 |>
+  select(QUESTID2, CATAG3, EDUHIGHCAT, NEWRACE2, IRINSUR4, INCOME, IRSEX, HVYDRKMON, MICATPY, MHTRTOTHPY, MHTSKTHPY, IRMHTRXMED, SUTRTALCPY, SUTSKTHPY, YEAR)
+```
+
+```{r}
+MIDUS_data_select <- MIDUS_data |>
+  select(RB1PRAGE, RB1PRSEX, RB1PA107, RB1PA107A4, RB1PA2, RB1PA53, RB1PB1, RB1PF1, RB1SA11T, RB1SA11U, RB1SUSEMH, RB1PB16, RB1SC1)
+```
+
+# Recoding of Data Variables into Matching Format
+
+```{r}
+MIDUS_data_select <- MIDUS_data_select |>
+  mutate(age = cut(RB1PRAGE, breaks = c(-Inf, 18, 26, 35, 50,  Inf), labels = c(1,2,3,4,5)), sex = as.numeric(RB1PRSEX), mn_hlth = (RB1SA11T - 1), alc = if_else(RB1PA53 > 1, 1, 0), edu = cut(RB1PB1, breaks = c(-Inf, 3, 5, 7, Inf), labels = c(1,2,3,4)), therapy = if_else(RB1SUSEMH > 1, 1, 0), income = cut(RB1PB16, breaks = c(-Inf, 20000, 50000, 75000, Inf), labels = c(1,2,3,4)), insur = ifelse(RB1SC1 == 1, 1, 0), no_hlth = ifelse(RB1PA107 == 1 & RB1PA107A4 != 1, 1, 0))
+
+MIDUS_data_select <- MIDUS_data_select |>
+  select(age, sex, edu, income, insur, therapy, alc, no_hlth, mn_hlth)
+```
+
+
+```{r}
+SAMHSA_data_select <- SAMHSA_data |>
+  mutate(age = CATAG3, sex = IRSEX, edu = EDUHIGHCAT, income = INCOME, insur = ifelse(IRINSUR4 == 1, 1, 0), therapy = (MHTRTOTHPY + SUTRTALCPY), alc = HVYDRKMON, no_hlth = ((MHTSKTHPY - 1) + (SUTSKTHPY - 1)), mn_hlth = ifelse(MICATPY == 0, 1, 0))
+
+SAMHSA_data_select <- SAMHSA_data_select |>
+  select(age, sex, edu, income, insur, therapy, alc, no_hlth, mn_hlth)
+```
+
+# Combination of Data into Single File
+
+```{r}
+library(skimr)
+
+skim(SAMHSA_data_select)
+skim(MIDUS_data_select)
+```
+
+```{r}
+sapply(SAMHSA_data_select, class)
+sapply(MIDUS_data_select, class)
+```
+
+
+```{r}
+MIDUS_data_select$age <- as.numeric(as.character(MIDUS_data_select$age))
+MIDUS_data_select$edu <- as.numeric(as.character(MIDUS_data_select$edu))
+MIDUS_data_select$income <- as.numeric(as.character(MIDUS_data_select$income))
+```
+
+```{r}
+MIDUS_data_select <- MIDUS_data_select |>
+  dplyr::mutate(
+    dplyr::across(
+      where(~inherits(.x, "haven_labelled")),
+      haven::zap_labels
+    )
+  )
+```
+
+```{r}
+combined_data <- bind_rows(SAMHSA_data_select, MIDUS_data_select)
+```
+
+```{r}
+combined_data$alc <- cut(combined_data$alc,
+                     breaks = 2,
+                     labels = c("Non-Drinking", "Drinking"))
+
+combined_data <- combined_data |>
+  mutate(no_hlth = if_else(no_hlth == 0, 1, 0), mn_hlth = if_else(mn_hlth == 0, 1, 0))
+```
+
+```{r}
+combined_data <- combined_data |>
+    dplyr::filter(!is.na(alc))
+```
+
+```{r}
+skim(combined_data)
+```
+
+# Advanced Machine Learning Model
+
+```{r}
+#| message: false
+
+library(tidyverse)
+library(tidymodels)
+
+options(conflicts.policy = "depends.ok")
+
+library(tidyposterior)
+library(DALEX, exclude= "explain")
+library(DALEXtra)
+source("https://github.com/jjcurtin/lab_support/blob/main/fun_ml.R?raw=true")
+library(xfun, include.only = "cache_rds")
+library(future)
+
+theme_set(theme_classic())
+options(tibble.width = Inf, dplyr.print_max=Inf)
+
+
+plan(multisession, workers = parallel::detectCores(logical = FALSE))
+```
+
+```{r}
+splits_test <- combined_data |> 
+  initial_split(prop = 4/5, strata = "alc")
+
+data_trn <- splits_test |> 
+  analysis()
+
+data_test <- splits_test |> 
+  assessment()
+
+splits_trn <- vfold_cv(combined_data, v = 10, repeats = 3, strata = "alc")
+
+rec_full <- recipe(alc ~ ., data = combined_data) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_range(all_predictors()) |>
+  themis::step_smote(alc, over_ratio = .8, neighbors = 50) |>
+  step_normalize(all_numeric_predictors())
+```
+
+
+
+```{r}
+tune_grid <- expand_grid(penalty = exp(seq(-3, 3, length.out = 10)),
+                           mixture = seq(0, 1, length.out = 5))
+```
+
+```{r}
+fits_trn <- cache_rds(
+  expr = {
+    logistic_reg(penalty = tune(),
+                          mixture = tune()) |> 
+    set_engine("glmnet") |> 
+    tune_grid(preprocessor = rec_full,
+              resamples = splits_trn,
+              grid = tune_grid,
+              metrics = metric_set(roc_auc))
+  }, 
+  dir = "cache/",
+  file = "combined_data_fits",
+  rerun = TRUE)
+```
+
+```{r}
+autoplot(fits_trn)
+```
+
+
+```{r}
+rec_prep <- rec_full |> 
+  prep(data_trn)
+feat_trn <- rec_prep |> 
+  bake(data_trn)
+feat_test <- rec_prep |> bake(data_test)
+
+fit_glmnet <-   
+  logistic_reg(penalty = select_best(fits_trn, metric = "roc_auc")$penalty, 
+               mixture = select_best(fits_trn, metric = "roc_auc")$mixture) |> 
+  set_engine("glmnet") |> 
+  set_mode("classification") |> 
+  fit(alc ~ ., data = feat_trn)
+```
+
+```{r}
+preds <- tibble(truth = feat_test$alc,
+                prob  = predict(fit_glmnet, feat_test, type = "prob")$.pred_Drinking)
+
+roc_data <- preds |>
+  roc_curve(prob, truth = truth)
+
+roc_data |>
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_path(linewidth = 0.5) +
+  geom_abline(lty = 3) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "1 - Specificity (FPR)",
+       y = "Sensitivity (TPR)")
+```
+
+```{r}
+cm <- tibble(truth = feat_test$alc,
+             estimate = predict(fit_glmnet, feat_test)$.pred_class) |>
+  conf_mat(truth, estimate)
+
+cm
+```
+
+```{r}
+autoplot(cm)
+```
+
+```{r}
+preds_thresh <- tibble(
+  truth       = feat_test$alc,
+  prob        = predict(fit_glmnet, feat_test, type = "prob")$.pred_Drinking,
+  estimate_10 = factor(if_else(prob >= .10, "Drinking", "Non-Drinking"),
+                       levels = c("Non-Drinking", "Drinking"))
+)
+
+preds_thresh
+```
+
+```{r}
+cm_10 <- preds_thresh |>
+  conf_mat(truth = truth, estimate = estimate_10)
+
+
+conf <- autoplot(cm_10, type = "heatmap")
+```
+
+ggsave("confusion_mtrx.png", plot = conf, width = 8, height = 6, dpi = 120)
+
+
+```{r}
+preds_thresh_7 <- tibble(
+  truth       = feat_test$alc,
+  prob        = predict(fit_glmnet, feat_test, type = "prob")$.pred_Drinking,
+  estimate_07 = factor(if_else(prob >= .07, "Drinking", "Non-Drinking"),
+                       levels = c("Non-Drinking", "Drinking"))
+)
+
+preds_thresh_7
+```
+
+```{r}
+cm_07 <- preds_thresh_7 |>
+  conf_mat(truth = truth, estimate = estimate_07)
+
+
+conf_07 <- autoplot(cm_07, type = "heatmap")
+```
+
+
+
+# Shaps value Feature Importance
+
+```{r}
+combined_data <- combined_data |>
+dplyr::mutate(
+dplyr::across(
+where(~inherits(.x, "haven_labelled")),
+haven::zap_labels
+)
+)
+```
+
+
+```{r}
+set.seed(55555)
+rec_full <- recipe(alc ~ ., data = combined_data) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_range(all_predictors()) |> 
+  themis::step_smote(alc, over_ratio = .8, neighbors = 50) |>
+  step_normalize(all_numeric_predictors())
+```
+
+```{r}
+grid_glmnet <- expand_grid(penalty = exp(seq(-8, 2, length.out = 5)),
+                           mixture = c(0, .25, .5, .75, 1))
+```
+
+```{r}
+splits <- vfold_cv(combined_data, v = 10, repeats = 3, strata = "alc")
+```
+
+```{r}
+fits_full <- cache_rds(
+  expr = {
+    logistic_reg(penalty = tune(),
+                 mixture = tune()) |> 
+    set_engine("glmnet") |> 
+    tune_grid(preprocessor = rec_full,
+              resamples = splits,
+              grid = grid_glmnet,
+              metrics = metric_set(bal_accuracy))
+  })
+```
+
+```{r}
+fits_full |> 
+  plot_hyperparameters(hp1 = "penalty", hp2 = "mixture", 
+                       metric = "bal_accuracy", log_hp1 = TRUE)
+
+(hp_best_full <- select_best(fits_full))
+```
+
+
+```{r}
+feat_all <- rec_full |> 
+  prep(combined_data) |> 
+  bake(combined_data)
+
+fit_full <- 
+  logistic_reg(penalty = hp_best_full$penalty,
+               mixture = hp_best_full$mixture) |> 
+  set_engine("glmnet") |> 
+  fit(alc ~ ., data = feat_all)
+```
+
+```{r}
+x <- feat_all |> select(-alc)
+
+y <- feat_all |> mutate(alc = if_else(alc == "Yes", 1, 0)) |> 
+  pull(alc)
+```
+
+
+
+
+```{r}
+predict_wrapper <- function(model, newdata) {
+  predict(model, newdata, type = "prob") |>  
+    pull(.pred_Yes)
+}
+
+explain_full <- explain_tidymodels(fit_full, 
+                                   data = x, 
+                                   y = y, 
+                                   predict_function = predict_wrapper)
+
+```
+
+```{r}
+x1 <- x |> 
+  slice(2000)
+
+x1
+```
+
+```{r}
+sv <- predict_parts(explain_full, 
+                    new_observation = x1,
+                    type = "shap",
+                    B = 25) # number of simulations
+
+sv
+```
+
+```{r}
+sv_df <- sv %>%
+  as.data.frame() %>%
+  filter(variable != "_baseline_") %>%   # remove intercept
+  arrange(contribution)
+
+ggplot(sv_df, aes(
+  x = contribution,
+  y = reorder(variable, contribution),
+  fill = contribution > 0
+)) +
+  geom_col(width = 0.7) +
+scale_fill_manual(
+    values = c("TRUE" = "#1b9e77", "FALSE" = "#d95f02"),
+    guide = "none"
+  ) +
+  labs(
+    title = "Shapley values for a single observation",
+    x = "SHAP value",
+    y = "Feature"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+x_sample <- x |> 
+  slice_sample(n = 20) |> 
+  glimpse()
+```
+
+```{r}
+get_shaps <- function(df1){
+  predict_parts(explain_full, 
+                new_observation = df1,
+                type = "shap",
+                B = 25) |> 
+    filter(B == 0) |> 
+    select(variable_name, variable_value, contribution) |> 
+    as_tibble()
+}
+
+local_shaps <- 
+    x_sample |>
+      mutate(id = row_number()) |>
+      nest(.by = id, .key = "dfs") |>  
+      mutate(shapleys = map(dfs, \(df1) get_shaps(df1))) |>
+      select(-dfs) |>
+      unnest(shapleys)
+```
+
+```{r}
+local_shaps |> 
+  glimpse()
+```
+
+```{r}
+local_shaps |>
+  mutate(contribution = abs(contribution)) |>
+  group_by(variable_name) |>
+  summarize(mean_shap = mean(contribution)) |>
+  arrange(desc(mean_shap)) |>
+  mutate(variable_name = factor(variable_name),
+         variable_name = fct_reorder(variable_name, mean_shap)) |>
+  ggplot(aes(x = variable_name, y = mean_shap)) +
+  geom_point() +
+  coord_flip()
+
+local_shaps_plot <- local_shaps |>
+  mutate(contribution = abs(contribution)) |>
+  group_by(variable_name) |>
+  summarize(mean_shap = mean(contribution)) |>
+  arrange(desc(mean_shap)) |>
+  mutate(variable_name = factor(variable_name),
+         variable_name = fct_reorder(variable_name, mean_shap)) |>
+  ggplot(aes(x = variable_name, y = mean_shap)) +
+  geom_point() +
+  coord_flip()
+```
+```{r}
+# Create label mapping
+label_mapping <- c(
+  "variable_name" = "Predictor",
+  "no_hlth" = "Can't get Care",
+  "mn_hlth" = "Anxiety/Depression",
+  "edu" = "Education",
+  "insur" = "Insurance"
+)
+ 
+# Function to capitalize variable names
+capitalize_var <- function(var_name) {
+  if (var_name %in% names(label_mapping)) {
+    return(label_mapping[[var_name]])
+  }
+  # Capitalize first letter of each word
+  return(str_to_title(var_name))
+}
+```
+
+
+```{r}
+local_shaps_plot <- local_shaps |>
+  mutate(contribution = abs(contribution)) |>
+  group_by(variable_name) |>
+  summarize(mean_shap = mean(contribution)) |>
+  arrange(desc(mean_shap)) |>
+  mutate(variable_name = factor(variable_name),
+         variable_name = fct_reorder(variable_name, mean_shap)) |>
+  ggplot(aes(x = variable_name, y = mean_shap)) +
+  geom_col() +
+  coord_flip() +
+  scale_x_discrete(labels = function(x) {
+    # Apply label mapping
+    x <- case_when(
+      x == "no_hlth" ~ "Can't get Care",
+      x == "mn_hlth" ~ "Anxiety/Depression",
+      x == "edu" ~ "Education",
+      x == "insur" ~ "Insurance",
+      TRUE ~ str_to_title(x))
+    return(x)
+  }) +
+  labs(x = "Predictor",
+  y = "Mean Shapley Value")
+
+local_shaps_plot
+```
+
+```{r}
+ggsave("newerest_shaps_plot.png", plot = local_shaps_plot, width = 8, height = 6, dpi = 120)
+```
